@@ -264,15 +264,57 @@ public class MainActivity extends AppCompatActivity {
                 Bitmap bmp = BitmapFactory.decodeByteArray(imgBytes, 0, imgBytes.length);
                 if (bmp == null) throw new Exception("Receipt image decode fail");
 
-                byte[] escpos = bitmapToEscPosRaster(bmp, 576);
-                OutputStream os = socket.getOutputStream();
-                int chunk = 1024;
-                for (int i = 0; i < escpos.length; i += chunk) {
-                    int len = Math.min(chunk, escpos.length - i);
-                    os.write(escpos, i, len);
-                    os.flush();
+                if (bmp.getWidth() != 576) {
+                    int newH = Math.max(1, Math.round(bmp.getHeight() * (576f / bmp.getWidth())));
+                    bmp = Bitmap.createScaledBitmap(bmp, 576, newH, true);
                 }
-                Thread.sleep(450);
+
+                OutputStream os = socket.getOutputStream();
+                os.write(new byte[]{0x1B, 0x40});
+                os.flush();
+                Thread.sleep(60);
+
+                int w = bmp.getWidth();
+                int h = bmp.getHeight();
+                int widthBytes = (w + 7) / 8;
+                int[] pixels = new int[w * h];
+                bmp.getPixels(pixels, 0, w, 0, 0, w, h);
+
+                int bandH = 24;
+                for (int y0 = 0; y0 < h; y0 += bandH) {
+                    int bh = Math.min(bandH, h - y0);
+                    ByteArrayOutputStream band = new ByteArrayOutputStream();
+                    band.write(0x1D); band.write(0x76); band.write(0x30); band.write(0x00);
+                    band.write(widthBytes & 0xFF); band.write((widthBytes >> 8) & 0xFF);
+                    band.write(bh & 0xFF); band.write((bh >> 8) & 0xFF);
+
+                    for (int dy = 0; dy < bh; dy++) {
+                        int y = y0 + dy;
+                        for (int xb = 0; xb < widthBytes; xb++) {
+                            int b = 0;
+                            for (int bit = 0; bit < 8; bit++) {
+                                int x = xb * 8 + bit;
+                                if (x < w) {
+                                    int c = pixels[y * w + x];
+                                    int lum = (int) (0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c));
+                                    if (lum < 175) b |= (0x80 >> bit);
+                                }
+                            }
+                            band.write(b);
+                        }
+                    }
+                    byte[] data = band.toByteArray();
+                    int step = 256;
+                    for (int i = 0; i < data.length; i += step) {
+                        os.write(data, i, Math.min(step, data.length - i));
+                        os.flush();
+                    }
+                    Thread.sleep(25);
+                }
+
+                os.write(new byte[]{0x1B, 0x64, 0x03, 0x1D, 0x56, 0x42, 0x00});
+                os.flush();
+                Thread.sleep(600);
                 sendStatus("Bill print ho gaya!", false);
             } catch (Exception e) {
                 sendStatus("Print fail: " + e.getMessage() + " (Printer ON check karein)", true);
@@ -282,43 +324,6 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
         });
-    }
-
-    private byte[] bitmapToEscPosRaster(Bitmap src, int targetWidth) {
-        Bitmap bmp = src;
-        if (src.getWidth() != targetWidth) {
-            int newH = Math.max(1, Math.round(src.getHeight() * (targetWidth / (float) src.getWidth())));
-            bmp = Bitmap.createScaledBitmap(src, targetWidth, newH, true);
-        }
-        int w = bmp.getWidth();
-        int h = bmp.getHeight();
-        int widthBytes = (w + 7) / 8;
-
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        out.write(0x1B); out.write(0x40);
-        out.write(0x1D); out.write(0x76); out.write(0x30); out.write(0x00);
-        out.write(widthBytes & 0xFF); out.write((widthBytes >> 8) & 0xFF);
-        out.write(h & 0xFF); out.write((h >> 8) & 0xFF);
-
-        int[] pixels = new int[w * h];
-        bmp.getPixels(pixels, 0, w, 0, 0, w, h);
-        for (int y = 0; y < h; y++) {
-            for (int xb = 0; xb < widthBytes; xb++) {
-                int b = 0;
-                for (int bit = 0; bit < 8; bit++) {
-                    int x = xb * 8 + bit;
-                    if (x < w) {
-                        int c = pixels[y * w + x];
-                        int lum = (int) (0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c));
-                        if (lum < 175) b |= (0x80 >> bit);
-                    }
-                }
-                out.write(b);
-            }
-        }
-        out.write(0x1B); out.write(0x64); out.write(0x03);
-        out.write(0x1D); out.write(0x56); out.write(0x42); out.write(0x00);
-        return out.toByteArray();
     }
 
     @Override
@@ -354,3 +359,4 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 }
+
