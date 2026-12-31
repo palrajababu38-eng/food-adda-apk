@@ -36,6 +36,7 @@ import androidx.core.content.ContextCompat;
 
 import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -56,6 +57,9 @@ public class MainActivity extends AppCompatActivity {
     private WebView webView;
     private ValueCallback<Uri[]> fileCallback;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final Object btLock = new Object();
+    private BluetoothSocket activeSocket = null;
+    private String activeMac = null;
     private String pendingBase64Png = null;
 
     private final ActivityResultLauncher<Intent> filePicker =
@@ -144,6 +148,26 @@ public class MainActivity extends AppCompatActivity {
 
         requestMicIfNeeded();
         webView.loadUrl(APP_URL);
+
+        // App khulte hi earbuds ki tarah saved printer se silently auto-connect!
+        autoConnectSavedPrinter();
+    }
+
+    private void autoConnectSavedPrinter() {
+        if (!hasBtPermission()) return;
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        if (adapter == null || !adapter.isEnabled()) return;
+        String savedMac = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_MAC, "");
+        if (savedMac == null || savedMac.isEmpty()) return;
+        executor.execute(() -> {
+            synchronized (btLock) {
+                try {
+                    ensureConnectedLocked(adapter, savedMac);
+                } catch (Exception ignored) {
+                    // Silent background warm-up; print time par retry hoga
+                }
+            }
+        });
     }
 
     private void requestMicIfNeeded() {
@@ -181,7 +205,7 @@ public class MainActivity extends AppCompatActivity {
                 handlePrintPng(data);
             } else {
                 pendingBase64Png = null;
-                sendStatus("Bluetooth permission denied.", true);
+                sendStatus("Bluetooth permission allow karein.", true);
             }
         }
     }
@@ -192,6 +216,59 @@ public class MainActivity extends AppCompatActivity {
                 "if(typeof faSetPrintStatus==='function'){faSetPrintStatus('" + safe + "'," + isErr + ");}",
                 null
         ));
+    }
+
+    private void closeSocketLocked() {
+        if (activeSocket != null) {
+            try { activeSocket.close(); } catch (Exception ignored) {}
+            activeSocket = null;
+        }
+        activeMac = null;
+    }
+
+    @SuppressLint("MissingPermission")
+    private BluetoothSocket openPrinterSocket(BluetoothAdapter adapter, BluetoothDevice device) throws Exception {
+        adapter.cancelDiscovery();
+        Exception last = null;
+
+        // Method 1: Standard Secure SPP
+        try {
+            BluetoothSocket s = device.createRfcommSocketToServiceRecord(SPP_UUID);
+            s.connect();
+            return s;
+        } catch (Exception e) { last = e; }
+
+        // Method 2: Insecure SPP (thermal printers par sabse reliable)
+        try {
+            Thread.sleep(250);
+            BluetoothSocket s = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID);
+            s.connect();
+            return s;
+        } catch (Exception e) { last = e; }
+
+        // Method 3: Direct RFCOMM Channel 1 reflection fallback (fixes "read ret: -1")
+        try {
+            Thread.sleep(250);
+            Method m = device.getClass().getMethod("createRfcommSocket", int.class);
+            BluetoothSocket s = (BluetoothSocket) m.invoke(device, 1);
+            s.connect();
+            return s;
+        } catch (Exception e) { last = e; }
+
+        throw last != null ? last : new Exception("Printer connect fail");
+    }
+
+    @SuppressLint("MissingPermission")
+    private BluetoothSocket ensureConnectedLocked(BluetoothAdapter adapter, String mac) throws Exception {
+        if (activeSocket != null && activeSocket.isConnected() && mac.equals(activeMac)) {
+            return activeSocket;
+        }
+        closeSocketLocked();
+        BluetoothDevice device = adapter.getRemoteDevice(mac);
+        BluetoothSocket s = openPrinterSocket(adapter, device);
+        activeSocket = s;
+        activeMac = mac;
+        return s;
     }
 
     private void handlePrintPng(String dataUrl) {
@@ -223,7 +300,7 @@ public class MainActivity extends AppCompatActivity {
     private void showPrinterPicker(BluetoothAdapter adapter, String dataUrl) {
         Set<BluetoothDevice> bonded = adapter.getBondedDevices();
         if (bonded == null || bonded.isEmpty()) {
-            sendStatus("Pehle Settings > Bluetooth mein Printer001 pair karein (PIN 0000).", true);
+            sendStatus("Settings > Bluetooth mein Printer001 pair karein (PIN 0000).", true);
             return;
         }
         List<BluetoothDevice> list = new ArrayList<>(bonded);
@@ -246,82 +323,92 @@ public class MainActivity extends AppCompatActivity {
                 .show();
     }
 
+    private void writeBitmapBands(OutputStream os, Bitmap bmp) throws Exception {
+        os.write(new byte[]{0x1B, 0x40});
+        os.flush();
+        Thread.sleep(60);
+
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        int widthBytes = (w + 7) / 8;
+        int[] pixels = new int[w * h];
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h);
+
+        int bandH = 24;
+        for (int y0 = 0; y0 < h; y0 += bandH) {
+            int bh = Math.min(bandH, h - y0);
+            ByteArrayOutputStream band = new ByteArrayOutputStream();
+            band.write(0x1D); band.write(0x76); band.write(0x30); band.write(0x00);
+            band.write(widthBytes & 0xFF); band.write((widthBytes >> 8) & 0xFF);
+            band.write(bh & 0xFF); band.write((bh >> 8) & 0xFF);
+
+            for (int dy = 0; dy < bh; dy++) {
+                int y = y0 + dy;
+                for (int xb = 0; xb < widthBytes; xb++) {
+                    int b = 0;
+                    for (int bit = 0; bit < 8; bit++) {
+                        int x = xb * 8 + bit;
+                        if (x < w) {
+                            int c = pixels[y * w + x];
+                            int lum = (int) (0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c));
+                            if (lum < 175) b |= (0x80 >> bit);
+                        }
+                    }
+                    band.write(b);
+                }
+            }
+            byte[] data = band.toByteArray();
+            int step = 256;
+            for (int i = 0; i < data.length; i += step) {
+                os.write(data, i, Math.min(step, data.length - i));
+                os.flush();
+            }
+            Thread.sleep(25);
+        }
+
+        // Feed 3 lines + partial cut
+        os.write(new byte[]{0x1B, 0x64, 0x03, 0x1D, 0x56, 0x42, 0x00});
+        os.flush();
+    }
+
     @SuppressLint("MissingPermission")
     private void printToMac(BluetoothAdapter adapter, String mac, String name, String dataUrl) {
         sendStatus((name != null ? name : "Printer") + " se print ho raha hai...", false);
         executor.execute(() -> {
-            BluetoothSocket socket = null;
             try {
-                BluetoothDevice device = adapter.getRemoteDevice(mac);
-                socket = device.createRfcommSocketToServiceRecord(SPP_UUID);
-                adapter.cancelDiscovery();
-                socket.connect();
-
                 String b64 = dataUrl;
                 int comma = b64.indexOf(',');
                 if (comma != -1) b64 = b64.substring(comma + 1);
                 byte[] imgBytes = Base64.decode(b64, Base64.DEFAULT);
                 Bitmap bmp = BitmapFactory.decodeByteArray(imgBytes, 0, imgBytes.length);
                 if (bmp == null) throw new Exception("Receipt image decode fail");
-
                 if (bmp.getWidth() != 576) {
                     int newH = Math.max(1, Math.round(bmp.getHeight() * (576f / bmp.getWidth())));
                     bmp = Bitmap.createScaledBitmap(bmp, 576, newH, true);
                 }
 
-                OutputStream os = socket.getOutputStream();
-                os.write(new byte[]{0x1B, 0x40});
-                os.flush();
-                Thread.sleep(60);
-
-                int w = bmp.getWidth();
-                int h = bmp.getHeight();
-                int widthBytes = (w + 7) / 8;
-                int[] pixels = new int[w * h];
-                bmp.getPixels(pixels, 0, w, 0, 0, w, h);
-
-                int bandH = 24;
-                for (int y0 = 0; y0 < h; y0 += bandH) {
-                    int bh = Math.min(bandH, h - y0);
-                    ByteArrayOutputStream band = new ByteArrayOutputStream();
-                    band.write(0x1D); band.write(0x76); band.write(0x30); band.write(0x00);
-                    band.write(widthBytes & 0xFF); band.write((widthBytes >> 8) & 0xFF);
-                    band.write(bh & 0xFF); band.write((bh >> 8) & 0xFF);
-
-                    for (int dy = 0; dy < bh; dy++) {
-                        int y = y0 + dy;
-                        for (int xb = 0; xb < widthBytes; xb++) {
-                            int b = 0;
-                            for (int bit = 0; bit < 8; bit++) {
-                                int x = xb * 8 + bit;
-                                if (x < w) {
-                                    int c = pixels[y * w + x];
-                                    int lum = (int) (0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c));
-                                    if (lum < 175) b |= (0x80 >> bit);
-                                }
+                // 2 attempts: pehle existing earbud-style socket se instant print; toot gaya ho to silent reconnect + retry!
+                Exception lastErr = null;
+                for (int attempt = 1; attempt <= 2; attempt++) {
+                    synchronized (btLock) {
+                        try {
+                            BluetoothSocket socket = ensureConnectedLocked(adapter, mac);
+                            writeBitmapBands(socket.getOutputStream(), bmp);
+                            sendStatus("Bill print ho gaya!", false);
+                            return;
+                        } catch (Exception e) {
+                            lastErr = e;
+                            closeSocketLocked();
+                            if (attempt == 1) {
+                                sendStatus("Reconnect karke dobara print ho raha hai...", false);
+                                Thread.sleep(350);
                             }
-                            band.write(b);
                         }
                     }
-                    byte[] data = band.toByteArray();
-                    int step = 256;
-                    for (int i = 0; i < data.length; i += step) {
-                        os.write(data, i, Math.min(step, data.length - i));
-                        os.flush();
-                    }
-                    Thread.sleep(25);
                 }
-
-                os.write(new byte[]{0x1B, 0x64, 0x03, 0x1D, 0x56, 0x42, 0x00});
-                os.flush();
-                Thread.sleep(600);
-                sendStatus("Bill print ho gaya!", false);
+                throw lastErr != null ? lastErr : new Exception("Printer connect fail");
             } catch (Exception e) {
                 sendStatus("Print fail: " + e.getMessage() + " (Printer ON check karein)", true);
-            } finally {
-                if (socket != null) {
-                    try { socket.close(); } catch (Exception ignored) {}
-                }
             }
         });
     }
@@ -337,6 +424,9 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        synchronized (btLock) {
+            closeSocketLocked();
+        }
         executor.shutdownNow();
         super.onDestroy();
     }
@@ -349,6 +439,9 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public void forgetPrinter() {
+            synchronized (btLock) {
+                closeSocketLocked();
+            }
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().clear().apply();
             sendStatus("Printer reset ho gaya. Agle print par naya printer chunein.", false);
         }
@@ -359,4 +452,3 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 }
-
